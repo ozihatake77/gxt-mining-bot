@@ -2,15 +2,7 @@
 /**
  * GXT Mining Auto-Claim Bot
  * Claims GXT mining rewards every hour via Supabase RPC.
- *
- * Setup:
- *   1. npm install
- *   2. cp .env.example .env
- *   3. Edit .env with your GXT email & password
- *   4. node gxt-miner.mjs
- *
- * Run in background:
- *   screen -dmS gxt-miner node gxt-miner.mjs
+ * Auto-solves slider puzzle captcha.
  */
 
 import { createClient } from '@supabase/supabase-js';
@@ -18,53 +10,47 @@ import crypto from 'crypto';
 import { readFileSync, existsSync } from 'fs';
 
 // ═══════════════════════════════════════════
-// LOAD .env FILE (simple parser, no deps)
+// LOAD .env
 // ═══════════════════════════════════════════
 function loadEnv() {
   const envPath = new URL('.env', import.meta.url).pathname;
   if (!existsSync(envPath)) return;
-  const lines = readFileSync(envPath, 'utf8').split('\n');
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx === -1) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    let val = trimmed.slice(eqIdx + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
-    }
-    if (!process.env[key]) process.env[key] = val;
+  for (const line of readFileSync(envPath, 'utf8').split('\n')) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const i = t.indexOf('=');
+    if (i === -1) continue;
+    const k = t.slice(0, i).trim();
+    let v = t.slice(i + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    if (!process.env[k]) process.env[k] = v;
   }
 }
 loadEnv();
 
 // ═══════════════════════════════════════════
-// CONFIG (from environment or .env)
+// CONFIG
 // ═══════════════════════════════════════════
 const SUPABASE_URL = 'https://eoerppzmsxhgmrcxrika.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_j-w0ixQxY1i505RyOrepyQ_9KosAIBA';
 const EMAIL = process.env.GXT_EMAIL;
 const PASSWORD=process.env.GXT_PASSWORD;
-const CHECK_INTERVAL = 60 * 1000; // Check every 60s
+const CHECK_INTERVAL = 60 * 1000;
+const GXT_BASE_URL = 'https://gxtexchange.com';
 
 if (!EMAIL || !PASSWORD) {
-  console.error('❌ Missing GXT_EMAIL or GXT_PASSWORD in environment or .env file.');
-  console.error('   cp .env.example .env && nano .env');
+  console.error('Missing GXT_EMAIL or GXT_PASSWORD in .env');
   process.exit(1);
 }
 
-// ═══════════════════════════════════════════
-// SUPABASE CLIENT
-// ═══════════════════════════════════════════
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth: { persistSession: false, autoRefreshToken: false }
 });
 
 function log(level, msg) {
   const ts = new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta', hour12: false });
-  const icons = { info: 'ℹ️', success: '✅', error: '❌', warn: '⚠️' };
-  console.log(`[${ts}] ${icons[level] || '•'} ${msg}`);
+  const icons = { info: '...', success: '[OK]', error: '[ERR]', warn: '[!]' };
+  console.log(`[${ts}] ${icons[level] || '-'} ${msg}`);
 }
 
 // ═══════════════════════════════════════════
@@ -85,24 +71,97 @@ async function authenticate() {
 }
 
 // ═══════════════════════════════════════════
+// SLIDER PUZZLE SOLVER
+// ═══════════════════════════════════════════
+async function solvePuzzle() {
+  log('info', 'Solving slider puzzle...');
+
+  // Step 1: Get puzzle (returns id + target_ratio)
+  const getRes = await fetch(`${GXT_BASE_URL}/api/public/puzzle`, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: { 'User-Agent': 'Mozilla/5.0' }
+  });
+
+  if (!getRes.ok) {
+    log('error', `Puzzle GET failed: ${getRes.status}`);
+    return null;
+  }
+
+  const puzzle = await getRes.json();
+  if (!puzzle.ok || !puzzle.id || typeof puzzle.target_ratio !== 'number') {
+    log('error', `Invalid puzzle response: ${JSON.stringify(puzzle)}`);
+    return null;
+  }
+
+  log('info', `Puzzle ID: ${puzzle.id.slice(0, 12)}... target_ratio: ${puzzle.target_ratio.toFixed(4)}`);
+
+  // Step 2: Submit the answer (ratio + device hash)
+  const deviceHash = crypto.createHash('sha256').update(`gxt-bot-${Date.now()}`).digest('hex').slice(0, 32);
+
+  const postRes = await fetch(`${GXT_BASE_URL}/api/public/puzzle`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0'
+    },
+    body: JSON.stringify({
+      id: puzzle.id,
+      ratio: puzzle.target_ratio,
+      device_hash: deviceHash
+    })
+  });
+
+  const result = await postRes.json();
+  if (result.ok) {
+    log('success', `Puzzle solved! ID: ${puzzle.id.slice(0, 12)}...`);
+    return puzzle.id;
+  }
+
+  log('error', `Puzzle failed: ${JSON.stringify(result)}`);
+  return null;
+}
+
+// ═══════════════════════════════════════════
 // MINING CLAIM
 // ═══════════════════════════════════════════
 async function claimMining() {
   const key = crypto.randomUUID();
-  log('info', `Calling claim_mining_v1 (${key.slice(0, 8)}...)`);
-  const { data, error } = await supabase.rpc('claim_mining_v1', {
+  log('info', `Claiming (${key.slice(0, 8)}...)`);
+
+  // Try without puzzle first
+  let { data, error } = await supabase.rpc('claim_mining_v1', {
     _idempotency_key: key,
     _puzzle_id: null,
   });
 
   if (error) {
     const msg = error.message || '';
+
+    // Puzzle required - solve it and retry
     if (msg.includes('puzzle_required') || msg.includes('puzzle_invalid')) {
-      log('warn', 'Slider puzzle required — claim once manually at https://gxtexchange.com/mining');
-      return { status: 'puzzle_required' };
+      log('warn', 'Puzzle required, solving...');
+      const puzzleId = await solvePuzzle();
+      if (!puzzleId) {
+        log('error', 'Could not solve puzzle');
+        return { status: 'puzzle_failed' };
+      }
+
+      // Retry with puzzle ID
+      const newKey = crypto.randomUUID();
+      ({ data, error } = await supabase.rpc('claim_mining_v1', {
+        _idempotency_key: newKey,
+        _puzzle_id: puzzleId,
+      }));
+
+      if (error) {
+        log('error', `Claim with puzzle failed: ${error.message}`);
+        return { status: 'error', error: error.message };
+      }
+    } else {
+      log('error', `Claim failed: ${msg} (${error.code})`);
+      return { status: 'error', error: msg };
     }
-    log('error', `Claim failed: ${msg} (${error.code})`);
-    return { status: 'error', error: msg };
   }
 
   if (data?.ok) {
@@ -129,7 +188,6 @@ async function runCycle() {
   const token = await authenticate();
   if (!token) return 5 * 60 * 1000;
 
-  // Fetch current state
   const { data: state } = await supabase.from('mining_state').select('*').maybeSingle();
   const { data: rateData } = await supabase.from('admin_settings').select('value').eq('key', 'mining_rate_per_hour').maybeSingle();
   const { data: balData } = await supabase.from('balances').select('amount').eq('asset', 'GXT').maybeSingle();
@@ -149,17 +207,16 @@ async function runCycle() {
     return Math.max(CHECK_INTERVAL, wait);
   }
   if (result.status === 'too_soon') return Math.max(CHECK_INTERVAL, result.nextIn * 1000 + 60000);
-  if (result.status === 'puzzle_required') return 3600000;
+  if (result.status === 'puzzle_failed') return 10 * 60 * 1000; // Retry in 10 min
   return 5 * 60 * 1000;
 }
 
 // ═══════════════════════════════════════════
 // START
 // ═══════════════════════════════════════════
-console.log('═══════════════════════════════════════════');
+console.log('===========================================');
 console.log('       GXT MINING AUTO-CLAIM BOT');
-console.log(`       LIVE - ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta', hour12: false })} WIB`);
-console.log('═══════════════════════════════════════════');
+console.log('===========================================');
 console.log('');
 
 while (true) {
